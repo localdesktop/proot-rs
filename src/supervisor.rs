@@ -25,13 +25,14 @@ use std::path::PathBuf;
 
 use libc::c_char;
 
-use crate::arch::{nr, Regs};
+use crate::arch::{nr, Regs, LOADER_ADDRESS};
 use crate::config::Config;
 use crate::ctx::{Ctx, KernelInfo};
 use crate::errno::Errno;
+use crate::fast::{self, Fast};
 use crate::sys::{self, pt};
 use crate::tracee::{Expect, Tracee};
-use crate::{error, execve, ext, log, mem, path, seccomp, syscall};
+use crate::{error, execve, ext, gpu, log, mem, path, seccomp, syscall};
 
 const OPTIONS: u32 = pt::O_TRACESYSGOOD
     | pt::O_TRACEFORK
@@ -44,6 +45,7 @@ const OPTIONS: u32 = pt::O_TRACESYSGOOD
 /// Runs the guest command; returns the exit status for the tracer to exit with.
 pub fn run(mut cfg: Config) -> i32 {
     survive_trapped_syscalls();
+    gpu::init(&mut cfg);
     path::init(&mut cfg);
     ext::sysvipc::sweep(&cfg.tmp_dir, false);
     path::sweep_sockets(&cfg.tmp_dir);
@@ -61,6 +63,9 @@ pub fn run(mut cfg: Config) -> i32 {
         }
     };
     ctx.kernel.seccomp = seccomp;
+    if seccomp {
+        ctx.fast = Fast::new(&ctx.cfg, &ctx.ext.fake_id0);
+    }
     log!(2, "kernel: {:?}", ctx.kernel);
     ctx.first_pid = pid;
     ctx.tracees.insert(pid, Tracee::new(pid));
@@ -206,7 +211,7 @@ impl Launch {
             envp,
             cwd: cstring(path::to_host(cfg, &cfg.cwd).into_os_string().into_vec())?,
             root: cstring(cfg.rootfs.as_os_str().as_bytes())?,
-            filter: seccomp::program(),
+            filter: seccomp::program(gpu::is_bound(cfg)),
             use_seccomp: !disabled,
             fd_limit,
             error,
@@ -226,7 +231,11 @@ fn guest_program(cfg: &Config, name: &OsStr) -> PathBuf {
     std::env::split_paths(&search)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
-        .find(|guest| path::to_host(cfg, guest).is_file())
+        .find(|guest| {
+            // Not followed: a symlink's target is a guest path.
+            let found = std::fs::symlink_metadata(path::to_host(cfg, guest));
+            found.is_ok_and(|it| !it.is_dir())
+        })
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
@@ -350,6 +359,9 @@ fn resume_request(ctx: &Ctx, t: &Tracee) -> u32 {
 }
 
 fn resume(ctx: &Ctx, t: &Tracee, how: Resume) {
+    if let Some(fast) = &ctx.fast {
+        fast.publish(ctx, t);
+    }
     let r = match how {
         Resume::Run(sig) => sys::resume(resume_request(ctx, t), t.pid, sig),
         Resume::Listen => sys::resume(pt::LISTEN, t.pid, 0),
@@ -463,7 +475,7 @@ impl Supervisor {
                     t.expect = Expect::Free;
                     write_back(t, &before, false);
                 }
-                Resume::Run(sig)
+                Resume::Run(fast::on_signal(ctx, t, sig).unwrap_or(sig))
             }
             pt::EVENT_SECCOMP => self.on_enter(ctx, t),
             pt::EVENT_FORK | pt::EVENT_VFORK | pt::EVENT_CLONE => self.on_new_child(ctx, t, event),
@@ -501,6 +513,13 @@ impl Supervisor {
             return Resume::Run(0);
         }
         let before = t.regs;
+        // Without seccomp, the loader's own syscalls stop as well.
+        if before.pc >> 32 == LOADER_ADDRESS >> 32 {
+            return Resume::Run(0);
+        }
+        if fast::on_syscall(ctx, t) {
+            return Resume::Run(0);
+        }
         syscall::enter(ctx, t);
         write_back(t, &before, true);
         t.expect = match (

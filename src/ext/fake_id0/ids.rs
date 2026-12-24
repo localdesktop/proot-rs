@@ -2,18 +2,10 @@
 
 use super::meta::Meta;
 use crate::errno::{Errno, Result};
+pub use crate::fast::shared::Ids;
 
 /// `-1`: leave this id unchanged.
 const UNSET: u32 = u32::MAX;
-
-/// Real, effective, saved and filesystem ids (all uids or all gids).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Ids {
-    pub r: u32,
-    pub e: u32,
-    pub s: u32,
-    pub fs: u32,
-}
 
 impl Ids {
     pub fn all(id: u32) -> Ids {
@@ -126,17 +118,6 @@ impl Cred {
     /// `2` write, `1` execute/search).
     pub fn permits(&self, fs: bool, meta: &Meta, is_dir: bool, want: u32) -> bool {
         let uid = if fs { self.uid.fs } else { self.uid.r };
-        let mode = meta.mode;
-        if uid == 0 {
-            return want & 1 == 0 || is_dir || mode & 0o111 != 0;
-        }
-        let bits = if uid == meta.uid {
-            mode >> 6
-        } else if self.in_group(meta.gid, fs) {
-            mode >> 3
-        } else {
-            mode
-        };
-        bits & 7 & want == want
+        meta.permits(uid, self.in_group(meta.gid, fs), is_dir, want)
     }
 }

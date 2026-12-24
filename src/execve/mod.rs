@@ -16,16 +16,19 @@
 //! The path the guest named is recorded in `sc.paths` (index 0, or 1 for `execveat`) for the
 //! post-hooks, although the argument register then points at the loader's host path.
 
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use crate::arch::{nr, SCRATCH_ADDRESS, SCRATCH_SLOT, SCRATCH_SLOTS};
+use crate::arch::{nr, SCRATCH_ADDRESS};
 use crate::ctx::Ctx;
 use crate::errno::{Errno, Result};
 use crate::ext::link2symlink;
+use crate::fast::{shared::HERE_ADDRESS, Sites};
 use crate::mem;
 use crate::path::{self, Follow};
 use crate::syscall::{PathArg, Syscall};
@@ -46,17 +49,13 @@ const ARG_MAX: usize = 2 << 20;
 /// The plan built at enter and consumed at the exit of a successful exec.
 #[derive(Clone, Debug, Default)]
 pub struct Pending {
-    /// Guest path the loader opens to map the program.
-    pub program_path: Vec<u8>,
     pub program: elf::Image,
-    /// Guest path and layout of the ELF interpreter.
-    pub interp: Option<(Vec<u8>, elf::Image)>,
+    /// The ELF interpreter.
+    pub interp: Option<elf::Image>,
     /// The path as the guest passed it (`AT_EXECFN`, process name).
     pub execfn: Vec<u8>,
     /// Canonical guest path of the program (the interpreter of a script), the new `t.exe`.
     pub exe: PathBuf,
-    /// Host path of the program.
-    pub host: PathBuf,
 }
 
 pub const TRAPPED: &[i64] = &[nr::EXECVE, nr::EXECVEAT];
@@ -128,7 +127,7 @@ pub fn enter(ctx: &mut Ctx, t: &mut Tracee, sc: &mut Syscall) -> Result<()> {
     if !elf::is_elf(&head) {
         return Err(Errno::ENOEXEC);
     }
-    let program = elf::load(&file, &head, elf::EXEC_PIC_ADDRESS)?;
+    let program = elf::load(host, &file, &head, elf::EXEC_PIC_ADDRESS)?;
     let interp = match &program.interp {
         Some(p) => Some(load_interp(ctx, t, p)?),
         None => None,
@@ -148,25 +147,23 @@ pub fn enter(ctx: &mut Ctx, t: &mut Tracee, sc: &mut Syscall) -> Result<()> {
 
     log!(2, "[{}] execve {}", t.pid, guest.display());
     t.exec = Some(Pending {
-        program_path: guest.as_os_str().as_bytes().to_vec(),
         program,
         interp,
         execfn,
         exe: guest,
-        host,
     });
     Ok(())
 }
 
 /// Called by [`crate::syscall::translate::exit`] for `execve`/`execveat`.
 pub fn exit(ctx: &mut Ctx, t: &mut Tracee, sc: &mut Syscall) {
-    let _ = (ctx, sc);
+    let _ = sc;
     let Some(p) = t.exec.take() else { return };
     if t.regs.ret() < 0 {
         return;
     }
     t.exe = p.exe.clone();
-    if let Err(e) = start_loader(t, &p) {
+    if let Err(e) = start_loader(ctx, t, &p) {
         // The old image is gone: without a script the loader can't run the program.
         error!("[{}] can't hand the load script to the loader: {e}", t.pid);
         // SAFETY: plain kill(2) on a tracee we own.
@@ -266,8 +263,8 @@ fn noexec_mount(host: &Path) -> bool {
     unsafe { libc::statvfs(c.as_ptr(), &mut st) == 0 && st.f_flag & libc::ST_NOEXEC != 0 }
 }
 
-fn load_interp(ctx: &Ctx, t: &Tracee, interp: &[u8]) -> Result<(Vec<u8>, elf::Image)> {
-    let (guest, host) = path::translate(
+fn load_interp(ctx: &Ctx, t: &Tracee, interp: &[u8]) -> Result<elf::Image> {
+    let (_, host) = path::translate(
         ctx,
         t,
         libc::AT_FDCWD,
@@ -276,14 +273,13 @@ fn load_interp(ctx: &Ctx, t: &Tracee, interp: &[u8]) -> Result<(Vec<u8>, elf::Im
     )?;
     let (file, head) = open_exec(&host)?;
     // Linux: an interpreter that isn't an arm64 ELF is "accessing a corrupted shared library".
-    let image = elf::load(&file, &head, elf::INTERP_PIC_ADDRESS).map_err(|e| {
+    elf::load(host, &file, &head, elf::INTERP_PIC_ADDRESS).map_err(|e| {
         if e == Errno::ENOEXEC {
             Errno(libc::ELIBBAD)
         } else {
             e
         }
-    })?;
-    Ok((guest.as_os_str().as_bytes().to_vec(), image))
+    })
 }
 
 fn read_argv(pid: i32, addr: u64) -> Result<Vec<Arg>> {
@@ -323,44 +319,62 @@ fn push_argv(sc: &mut Syscall, pid: i32, argv: &[Arg]) -> Result<u64> {
     sc.push(pid, &ptrs).map_err(|_| Errno(libc::E2BIG))
 }
 
-/// Writes the load script and its strings below the new stack pointer and points sp and x0 at
-/// it. The loader runs on the stack below the script.
-fn start_loader(t: &mut Tracee, p: &Pending) -> Result<()> {
+/// Writes the strings and the load script below the new stack pointer and points sp and x0 at the
+/// script. The loader runs on the stack below it.
+fn start_loader(ctx: &Ctx, t: &mut Tracee, p: &Pending) -> Result<()> {
     let sp = t.regs.sp;
-    let mut strings = Vec::new();
-    let mut add_string = |s: &[u8]| {
-        let offset = strings.len() as u64;
-        strings.extend_from_slice(s);
-        strings.push(0);
-        offset
+    let mut end = sp;
+    let mut push = |bytes: &[u8]| {
+        end = (end - bytes.len() as u64) & !15;
+        mem::write(t.pid, end, bytes).map(|()| end)
     };
-    let program_path = add_string(&p.program_path);
-    let interp_path = p.interp.as_ref().map(|(path, _)| add_string(path));
-    let execfn = add_string(&p.execfn);
+    let mut push_string = |s: &[u8]| push(&[s, b"\0"].concat());
 
-    let script_words = script_len(p);
-    let total = script_words as u64 * 8 + strings.len() as u64;
-    let base = (sp - total) & !15;
-    let strings_at = base + script_words as u64 * 8;
-
-    let mut words = Vec::with_capacity(script_words);
-    // First, because the loader's own `openat` needs it.
-    words.extend(
-        loadscript::Mmap {
-            action: loadscript::MMAP_ANON,
-            addr: SCRATCH_ADDRESS,
-            length: SCRATCH_SLOT * SCRATCH_SLOTS,
-            prot: (libc::PROT_READ | libc::PROT_WRITE) as u64,
+    let page = elf::page_size();
+    let mut words = Vec::new();
+    let mut map = |addr, length, prot| {
+        let action = loadscript::MMAP_ANON;
+        let statement = loadscript::Mmap {
+            action,
+            addr,
+            length,
+            prot,
             ..Default::default()
-        }
-        .encode(),
+        };
+        words.extend(statement.encode());
+    };
+    let read_write = (libc::PROT_READ | libc::PROT_WRITE) as u64;
+    map(
+        SCRATCH_ADDRESS,
+        HERE_ADDRESS - SCRATCH_ADDRESS + page,
+        read_write,
     );
-    open_and_map(&mut words, strings_at + program_path, &p.program);
-    if let (Some((_, interp)), Some(path)) = (&p.interp, interp_path) {
-        open_and_map(&mut words, strings_at + path, interp);
+    // Room for the stubs of each file, which have to be near it.
+    let images = [Some(&p.program), p.interp.as_ref()].into_iter().flatten();
+    let stubs = images.clone().map(|image| image.end() + page);
+    if let Some(fast) = &ctx.fast {
+        for addr in stubs.clone() {
+            map(addr, page, (libc::PROT_READ | libc::PROT_EXEC) as u64);
+        }
+        let path = push_string(fast.path().as_bytes())?;
+        words.extend(
+            loadscript::Inside {
+                action: loadscript::INSIDE,
+                path,
+                page,
+            }
+            .encode(),
+        );
+    }
+    for image in images {
+        open_and_map(
+            &mut words,
+            push_string(image.host.as_os_str().as_bytes())?,
+            image,
+        );
     }
     if needs_exec_stack(p) {
-        let start = sp & !(elf::page_size() - 1);
+        let start = sp & !(page - 1);
         words.extend(
             loadscript::StackExec {
                 action: loadscript::STACK_EXEC,
@@ -369,7 +383,7 @@ fn start_loader(t: &mut Tracee, p: &Pending) -> Result<()> {
             .encode(),
         );
     }
-    let entry = p.interp.as_ref().map_or(p.program.entry, |(_, i)| i.entry);
+    let entry = p.interp.as_ref().map_or(p.program.entry, |i| i.entry);
     let start = loadscript::Start {
         action: loadscript::START,
         stack_pointer: sp,
@@ -378,39 +392,21 @@ fn start_loader(t: &mut Tracee, p: &Pending) -> Result<()> {
         at_phent: 56,
         at_phnum: p.program.phnum,
         at_entry: p.program.entry,
-        at_base: p.interp.as_ref().map_or(0, |(_, i)| i.bias),
-        execfn: strings_at + execfn,
+        at_base: p.interp.as_ref().map_or(0, |i| i.bias),
+        execfn: push_string(&p.execfn)?,
     };
     words.extend(start.encode());
-    debug_assert_eq!(words.len(), script_words);
-
-    let mut bytes = Vec::with_capacity(total as usize);
-    for w in &words {
-        bytes.extend_from_slice(&w.to_le_bytes());
-    }
-    bytes.extend_from_slice(&strings);
-    mem::write(t.pid, base, &bytes)?;
-    t.regs.sp = base;
-    t.regs.x[0] = base;
+    let script: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let script = push(&script)?;
+    let sites = Sites::new(stubs, &t.sites.borrow());
+    t.sites = Rc::new(RefCell::new(sites));
+    t.regs.sp = script;
+    t.regs.x[0] = script;
     Ok(())
 }
 
-fn script_len(p: &Pending) -> usize {
-    use loadscript::{words, Mmap, Open, StackExec, Start};
-    let image = |i: &elf::Image| words::<Open>() + i.mappings.len() * words::<Mmap>();
-    words::<Mmap>()
-        + image(&p.program)
-        + p.interp.as_ref().map_or(0, |(_, i)| image(i))
-        + if needs_exec_stack(p) {
-            words::<StackExec>()
-        } else {
-            0
-        }
-        + words::<Start>()
-}
-
 fn needs_exec_stack(p: &Pending) -> bool {
-    p.program.exec_stack || p.interp.as_ref().is_some_and(|(_, i)| i.exec_stack)
+    p.program.exec_stack || p.interp.as_ref().is_some_and(|i| i.exec_stack)
 }
 
 fn open_and_map(words: &mut Vec<u64>, path: u64, image: &elf::Image) {

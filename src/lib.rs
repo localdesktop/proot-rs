@@ -17,7 +17,10 @@
 //!    registers are restored, and results are fixed up (detranslated paths, fake ids, filtered
 //!    directory listings).
 
-#[cfg(not(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android"))))]
+#[cfg(not(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+)))]
 compile_error!("proot-rs only supports arm64 Linux and Android");
 
 pub mod arch;
@@ -26,6 +29,8 @@ pub mod ctx;
 pub mod errno;
 pub mod execve;
 pub mod ext;
+pub mod fast;
+pub mod gpu;
 pub mod log;
 pub mod mem;
 pub mod path;
@@ -38,4 +43,5 @@ pub mod tracee;
 pub use config::Config;
 pub use ctx::Ctx;
 pub use errno::{Errno, Result};
+pub use supervisor::run;
 pub use tracee::Tracee;

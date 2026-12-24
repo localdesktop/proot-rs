@@ -11,6 +11,7 @@ mod files;
 pub mod ids;
 pub mod meta;
 mod net;
+mod record;
 mod stat;
 
 use std::ffi::CString;
@@ -21,6 +22,7 @@ use crate::arch::nr;
 use crate::config::Config;
 use crate::ctx::Ctx;
 use crate::errno::{Errno, Result};
+use crate::fast;
 use crate::mem;
 use crate::syscall::Syscall;
 use crate::tracee::Tracee;
@@ -268,6 +270,7 @@ fn chroot(ctx: &Ctx, t: &mut Tracee, sc: &mut Syscall) -> Result<()> {
             ..cfg.clone()
         };
         t.root = Some(std::rc::Rc::new(root));
+        fast::turn_off(t);
     }
     sc.skip(0);
     Ok(())

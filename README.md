@@ -1,12 +1,34 @@
 # proot-rs
 
-[PRoot](https://proot-me.github.io) in Rust, for arm64. It runs a Linux root filesystem without root, on Android and on Linux.
+Another Rust implementation of [PRoot](https://proot-me.github.io), the ptrace-based tool that runs a Linux root filesystem without root. For arm64, on Android and on Linux.
 
-It comes from [Local Desktop](https://github.com/localdesktop/localdesktop.github.io), an Android app that runs Arch Linux and its desktop with it:
+It was originally written for [Local Desktop](https://github.com/localdesktop/localdesktop.github.io), an Android app written in Rust that runs desktop Linux on Android, where PRoot was the core component that made the app work. But PRoot is written in C, which was hard to maintain and to cross-compile together with the app's Rust code, so we wrote our own. Even though it was made for Local Desktop, any app that needs PRoot can use it.
 
 ![Arch Linux with its desktop, on an Android device without root](https://raw.githubusercontent.com/localdesktop/proot-rs/main/desktop.webp)
 
-This is not the [`proot-rs` of the PRoot project](https://github.com/proot-me/proot-rs), which is a separate program with the same goal.
+From Rust, it is one safe function to call, without C code or `unsafe`:
+
+```rust
+let args = ["-r", "./rootfs", "--bind=/dev", "--bind=/proc", "/bin/ls", "/"];
+let config = proot_rs::Config::from_args(args.map(Into::into).to_vec())?;
+let exit_code = proot_rs::run(config);
+```
+
+## Benchmark
+
+| | proot-rs | [Termux's PRoot](https://github.com/termux/proot) | [PRoot](https://github.com/proot-me/proot) | [proot-me/proot-rs](https://github.com/proot-me/proot-rs) |
+|---|---:|---:|---:|---:|
+| Version | 0.2.0 | 5.1.107 | 5.5.0 | 0.1.0 |
+| Written in | Rust | C | C | Rust |
+| Look up a file | **20 µs** | 360 µs | 430 µs | crashes |
+| Open and close a file | **15 µs** | 360 µs | 220 µs | crashes |
+| `git status`, 2,000 files | **0.06 s** | 0.36 s | 0.34 s | crashes |
+| `du -s /usr`, 260 MB | **0.11 s** | 1.5 s | 1.3 s | crashes |
+| Start 100 programs | **0.45 s** | 0.59 s | 0.63 s | crashes |
+| Compile 15 files with gcc | **1.1 s** | 2.0 s | no gcc | crashes |
+| Install git and gcc with `apk` | 11.1 s | **9.0 s** | fails | crashes |
+
+Medians in Alpine Linux on a OnePlus Open (Snapdragon 8 Gen 2, Android 16). Installing takes longer with proot-rs because it also remembers the owner of every file, so `chown` works. PRoot can't install gcc there, because Android refuses its hard links. The arm64 release of proot-me/proot-rs runs `cat` and `ls`, but every shell crashes with a bus error, and the tests start one.
 
 ## Install
 

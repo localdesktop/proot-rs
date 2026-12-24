@@ -2,12 +2,16 @@
 //! register sets, seccomp. All return `crate::Result`.
 
 use std::ffi::{c_void, CString};
+use std::fs::OpenOptions;
 use std::mem::{size_of, MaybeUninit};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::arch::Regs;
+use crate::arch::{nr, Regs};
 use crate::errno::{Errno, Result};
 
 const NT_PRSTATUS: usize = 1;
@@ -22,6 +26,7 @@ pub mod pt {
     pub const SYSCALL: u32 = 24;
     pub const GETEVENTMSG: u32 = 0x4201;
     pub const GETSIGINFO: u32 = 0x4202;
+    pub const SETSIGINFO: u32 = 0x4203;
     pub const GETREGSET: u32 = 0x4204;
     pub const SETREGSET: u32 = 0x4205;
     pub const SEIZE: u32 = 0x4206;
@@ -95,6 +100,11 @@ pub fn get_siginfo(pid: i32) -> Result<libc::siginfo_t> {
     ptrace(pt::GETSIGINFO, pid, 0, info.as_mut_ptr() as usize)?;
     // SAFETY: zero-initialised and filled by the kernel.
     Ok(unsafe { info.assume_init() })
+}
+
+/// `PTRACE_SETSIGINFO`.
+pub fn set_siginfo(pid: i32, info: &libc::siginfo_t) -> Result<()> {
+    ptrace(pt::SETSIGINFO, pid, 0, info as *const _ as usize).map(drop)
 }
 
 /// Whether a stopped tracee blocks `sig` (`PTRACE_GETSIGMASK`).
@@ -191,4 +201,44 @@ pub fn kernel_version() -> (u32, u32) {
             .fold(0u32, |n, &c| n * 10 + (c - b'0') as u32)
     });
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+
+/// A new file in `dir`, already unlinked: it lives as long as the tracer keeps it open.
+pub fn unlinked_file(dir: &Path) -> Result<OwnedFd> {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..64 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".ldproot-{}-{n}", std::process::id()));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(f) => {
+                let _ = std::fs::remove_file(&path);
+                return Ok(f.into());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+    Err(Errno(libc::ENOSPC))
+}
+
+/// Whether the kernel, and Android's policy, let programs use `statx`.
+pub fn has_statx() -> bool {
+    let mut about = [0u64; 32];
+    // SAFETY: `about` has the size of a `struct statx`.
+    unsafe {
+        libc::syscall(
+            nr::STATX,
+            0,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            0,
+            about.as_mut_ptr(),
+        ) == 0
+    }
 }

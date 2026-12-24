@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use crate::config::Config;
 use crate::ext;
+use crate::fast::Fast;
 use crate::tracee::Tracee;
 
 pub struct Ctx {
@@ -16,6 +17,7 @@ pub struct Ctx {
     /// Kernel quirks probed once at start.
     pub kernel: KernelInfo,
     pub ext: ext::Global,
+    pub fast: Option<Fast>,
     /// Exit status of the first guest process, once it has exited.
     pub first_exit: Option<i32>,
     pub first_pid: i32,
@@ -48,6 +50,7 @@ impl Ctx {
             tracees: HashMap::new(),
             kernel: KernelInfo::default(),
             ext: ext::Global::default(),
+            fast: None,
             first_exit: None,
             first_pid: 0,
         }

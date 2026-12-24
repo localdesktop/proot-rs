@@ -40,10 +40,7 @@ pub struct Config {
 }
 
 /// File names the loader is looked up under, next to the tracer executable.
-pub const LOADER_NAMES: &[&str] = &[
-    "proot-rs-loader",
-    "libproot_rs_loader.so",
-];
+pub const LOADER_NAMES: &[&str] = &["proot-rs-loader", "libproot_rs_loader.so"];
 
 impl Config {
     /// Parses `std::env::args_os()` minus the program name. Errors are user-facing messages.

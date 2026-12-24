@@ -1,5 +1,6 @@
 //! `ioctl` requests that need rewriting (terminal `TCSETS*`/`TCGETS2`, `FICLONE`, buffers
-//! in shared memory). The seccomp filter traps only these request numbers, never GPU ioctls.
+//! in shared memory). The seccomp filter traps only these request numbers, and those that go to
+//! [`crate::fast::msm`].
 //!
 //! Android's SELinux policy only lets apps use a short list of tty ioctls: `TCSETSF` and the
 //! `termios2` family are refused, so they become their plain `TCSETS*`/`TCGETS` equivalents

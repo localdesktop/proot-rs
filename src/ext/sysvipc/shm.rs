@@ -3,11 +3,8 @@
 //! opening it through `/proc/<tracer>/fd/N`.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
     command, for_each_process, now, page_size, Answer, IpcObject, ObjRef, Perm, Stage, IPC_INFO,
@@ -17,6 +14,7 @@ use crate::arch::nr;
 use crate::ctx::Ctx;
 use crate::errno::{Errno, Result};
 use crate::mem;
+use crate::sys;
 use crate::syscall::Syscall;
 use crate::tracee::Tracee;
 
@@ -395,7 +393,7 @@ fn backing(memfd: bool, tmp_dir: &Path, size: u64) -> Result<OwnedFd> {
         }
         unsafe { OwnedFd::from_raw_fd(fd as i32) }
     } else {
-        unlinked_file(tmp_dir)?
+        sys::unlinked_file(tmp_dir)?
     };
     if !fd_headroom(fd.as_raw_fd())
         || unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) } < 0
@@ -417,30 +415,6 @@ fn fd_headroom(fd: i32) -> bool {
     }
     let limit = lim.rlim_cur.min(i32::MAX as libc::rlim_t) as i64;
     (fd as i64) < limit - (limit / 4).min(256)
-}
-
-/// A new file in `dir`, already unlinked: it lives as long as the tracer keeps it open.
-fn unlinked_file(dir: &Path) -> Result<OwnedFd> {
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    for _ in 0..64 {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".ldproot-shm-{}-{n}", std::process::id()));
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(f) => {
-                let _ = std::fs::remove_file(&path);
-                return Ok(f.into());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => break,
-        }
-    }
-    Err(Errno(libc::ENOSPC))
 }
 
 /// Android 8 and 9 kill apps that call `memfd_create` with SIGSYS, and SELinux may refuse to

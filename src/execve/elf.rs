@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
 
 use crate::errno::{Errno, Result};
 
@@ -46,6 +47,8 @@ pub struct Mapping {
 /// What the loader needs to know about one ELF file, with addresses already relocated.
 #[derive(Clone, Debug, Default)]
 pub struct Image {
+    /// Host path of the file.
+    pub host: PathBuf,
     pub mappings: Vec<Mapping>,
     pub entry: u64,
     /// Address of the program headers in memory (`AT_PHDR`), 0 when they aren't mapped.
@@ -92,9 +95,20 @@ pub fn page_size() -> u64 {
     }
 }
 
+impl Image {
+    /// The first address behind its mappings.
+    pub fn end(&self) -> u64 {
+        self.mappings
+            .iter()
+            .map(|m| m.addr + m.length)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 /// Parses an arm64 ELF executable or shared object whose first bytes are `head`, and lays it out
 /// at `pic_base` if it is position independent. Anything else is `ENOEXEC`.
-pub fn load(file: &File, head: &[u8], pic_base: u64) -> Result<Image> {
+pub fn load(host: PathBuf, file: &File, head: &[u8], pic_base: u64) -> Result<Image> {
     if head.len() < EHDR_SIZE || !is_elf(head) || head[4] != ELFCLASS64 || head[5] != ELFDATA2LSB {
         return Err(Errno::ENOEXEC);
     }
@@ -122,6 +136,7 @@ pub fn load(file: &File, head: &[u8], pic_base: u64) -> Result<Image> {
 
     let page = page_size();
     let mut image = Image {
+        host,
         phnum: phnum as u64,
         ..Default::default()
     };

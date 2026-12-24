@@ -1,14 +1,15 @@
 //! The BPF filter the first guest process installs before its first `execve`. It returns
 //! `SECCOMP_RET_TRACE` for the trapped syscalls (for `ioctl`, only the request numbers in
-//! [`crate::ext::ioctl`]) and `SECCOMP_RET_ALLOW` for everything else, so most syscalls never stop
+//! [`crate::ext::ioctl`] and those of a GPU) and `SECCOMP_RET_ALLOW` for everything else, so most syscalls never stop
 //! at the tracer. Rejects non-aarch64 audit arches.
 //!
 //! The syscall number is matched with a binary search tree, so an untraced syscall costs a
 //! handful of BPF instructions however many numbers are trapped.
 
-use crate::arch::nr;
+use crate::arch::{nr, LOADER_ADDRESS};
 use crate::errno::{Errno, Result};
 use crate::ext;
+use crate::fast::shared::SHARED_MEMORY;
 
 /// Every syscall number the tracer needs to see: [`crate::syscall::translate::TRAPPED`],
 /// [`crate::execve::TRAPPED`] and [`crate::ext::trapped`], sorted and deduplicated.
@@ -28,6 +29,8 @@ const RET_ALLOW: u32 = 0x7fff_0000;
 
 const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
+/// High half of `seccomp_data.instruction_pointer`.
+const OFF_PC_HIGH: u32 = 12;
 /// Low half of `seccomp_data.args[i]` (little-endian).
 const fn off_arg(i: usize) -> u32 {
     16 + 8 * i as u32
@@ -35,6 +38,7 @@ const fn off_arg(i: usize) -> u32 {
 
 /// BPF opcodes (`linux/bpf_common.h`), which the `libc` crate lacks on Android.
 const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+const AND_K: u16 = 0x54; // BPF_ALU | BPF_AND | BPF_K
 const JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
 const JGE_K: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
 const JA: u16 = 0x05; // BPF_JMP | BPF_JA
@@ -53,35 +57,38 @@ fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
     libc::sock_filter { code, jt, jf, k }
 }
 
+/// The word at `.0` has the value `.2` in the bits `.1`.
+type Check = (u32, u32, u32);
+
 /// What the filter does for one syscall number.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Action {
     Trace,
-    /// Trace only when argument `.0` (low 32 bits) is one of `.1`.
-    TraceIf(usize, &'static [u32]),
+    /// Trace only when one of them is so.
+    TraceIf(Vec<Check>),
     /// Trace only when argument `.0` is not 0.
     TraceIfNonZero(usize),
     Errno(i32),
 }
 
-fn rules() -> Vec<(u32, Action)> {
+fn rules(gpu: bool) -> Vec<(u32, Action)> {
     let full = trapped();
     let mut rules: Vec<(u32, Action)> = full.iter().map(|&n| (n as u32, Action::Trace)).collect();
-    let partial = [
-        (
-            nr::IOCTL,
-            Action::TraceIf(1, ext::ioctl::trapped_requests()),
-        ),
-        (
-            nr::PRCTL,
-            Action::TraceIf(0, ext::kompat::TRAPPED_PRCTL_OPTIONS),
-        ),
-    ];
-    for (n, action) in partial {
-        if let Action::TraceIf(_, values) = action {
-            if !values.is_empty() && !full.contains(&n) {
-                rules.push((n as u32, action));
-            }
+    let is = |arg, values: &[u32]| -> Vec<Check> {
+        let check = |&value| (off_arg(arg), u32::MAX, value);
+        values.iter().map(check).collect()
+    };
+    let mut ioctl = is(1, ext::ioctl::trapped_requests());
+    let mut mmap = Vec::new();
+    if gpu {
+        ioctl.push((off_arg(1), 0xff00, u32::from(b'd') << 8));
+        let bit = (SHARED_MEMORY >> 32) as u32;
+        mmap.push((off_arg(5) + 4, bit, bit));
+    }
+    let prctl = is(0, ext::kompat::TRAPPED_PRCTL_OPTIONS);
+    for (n, checks) in [(nr::IOCTL, ioctl), (nr::MMAP, mmap), (nr::PRCTL, prctl)] {
+        if !checks.is_empty() && !full.contains(&n) {
+            rules.push((n as u32, Action::TraceIf(checks)));
         }
     }
     for &(n, arg) in crate::syscall::translate::TRAPPED_WITH_ADDRESS {
@@ -99,20 +106,22 @@ fn rules() -> Vec<(u32, Action)> {
     rules
 }
 
-fn emit_action(out: &mut Vec<libc::sock_filter>, action: Action) {
+fn emit_action(out: &mut Vec<libc::sock_filter>, action: &Action) {
     match action {
         Action::Trace => out.push(stmt(RET_K, RET_TRACE)),
-        Action::Errno(e) => out.push(stmt(RET_K, RET_ERRNO | (e as u32 & 0xffff))),
-        Action::TraceIf(arg, values) => {
-            out.push(stmt(LD_W_ABS, off_arg(arg)));
-            let n = values.len();
-            for (i, &v) in values.iter().enumerate() {
-                out.push(jump(JEQ_K, v, (n - i) as u8, 0));
+        Action::Errno(e) => out.push(stmt(RET_K, RET_ERRNO | (*e as u32 & 0xffff))),
+        Action::TraceIf(checks) => {
+            let mut left = checks.len() * 3;
+            for &(at, mask, value) in checks {
+                left -= 3;
+                out.push(stmt(LD_W_ABS, at));
+                out.push(stmt(AND_K, mask));
+                out.push(jump(JEQ_K, value, left as u8 + 1, 0));
             }
             out.push(stmt(RET_K, RET_ALLOW));
             out.push(stmt(RET_K, RET_TRACE));
         }
-        Action::TraceIfNonZero(arg) => {
+        &Action::TraceIfNonZero(arg) => {
             out.push(stmt(LD_W_ABS, off_arg(arg)));
             out.push(jump(JEQ_K, 0, 0, 3));
             out.push(stmt(LD_W_ABS, off_arg(arg) + 4));
@@ -123,10 +132,10 @@ fn emit_action(out: &mut Vec<libc::sock_filter>, action: Action) {
     }
 }
 
-fn action_len(action: Action) -> usize {
+fn action_len(action: &Action) -> usize {
     match action {
         Action::Trace | Action::Errno(_) => 1,
-        Action::TraceIf(_, values) => values.len() + 3,
+        Action::TraceIf(checks) => checks.len() * 3 + 2,
         Action::TraceIfNonZero(_) => 6,
     }
 }
@@ -138,8 +147,8 @@ const LEAF: usize = 4;
 /// ends in a return.
 fn emit_tree(out: &mut Vec<libc::sock_filter>, rules: &[(u32, Action)]) {
     if rules.len() <= LEAF {
-        for &(n, action) in rules {
-            out.push(jump(JEQ_K, n, 0, action_len(action) as u8));
+        for (n, action) in rules {
+            out.push(jump(JEQ_K, *n, 0, action_len(action) as u8));
             emit_action(out, action);
         }
         out.push(stmt(RET_K, RET_ALLOW));
@@ -155,15 +164,19 @@ fn emit_tree(out: &mut Vec<libc::sock_filter>, rules: &[(u32, Action)]) {
     emit_tree(out, &rules[mid..]);
 }
 
-/// The filter program.
-pub fn program() -> Vec<libc::sock_filter> {
+/// The filter program. With `gpu`, for [`crate::fast::msm`] as well.
+pub fn program(gpu: bool) -> Vec<libc::sock_filter> {
     let mut out = vec![
         stmt(LD_W_ABS, OFF_ARCH),
         jump(JEQ_K, AUDIT_ARCH_AARCH64, 1, 0),
         stmt(RET_K, RET_KILL),
+        // The loader, and what of it answers syscalls (see `crate::fast`), uses host paths.
+        stmt(LD_W_ABS, OFF_PC_HIGH),
+        jump(JEQ_K, (LOADER_ADDRESS >> 32) as u32, 0, 1),
+        stmt(RET_K, RET_ALLOW),
         stmt(LD_W_ABS, OFF_NR),
     ];
-    emit_tree(&mut out, &rules());
+    emit_tree(&mut out, &rules(gpu));
     out
 }
 

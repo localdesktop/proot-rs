@@ -135,7 +135,7 @@ pub fn enter_exec(ctx: &mut Ctx, t: &mut Tracee, sc: &mut Syscall) -> Result<()>
     let program = t
         .exec
         .as_ref()
-        .map(|p| p.host.as_path())
+        .map(|p| p.program.host.as_path())
         .filter(|h| in_rootfs(ctx, h));
     let ids = match program {
         Some(host) => match MetaPath::of(host).and_then(|m| m.read()) {

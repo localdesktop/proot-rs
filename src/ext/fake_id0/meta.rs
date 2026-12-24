@@ -7,17 +7,7 @@ use std::ffi::CStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-pub const TAG: &[u8] = b".proot-meta-file.";
-pub const SUFFIX: &[u8] = b".meta";
-
-/// What a meta file records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Meta {
-    /// Permission bits, including set-id and sticky bits.
-    pub mode: u32,
-    pub uid: u32,
-    pub gid: u32,
-}
+pub use super::record::{parse, Meta, SUFFIX, TAG};
 
 const CAP: usize = libc::PATH_MAX as usize + 1;
 const NAME_MAX: usize = 255;
@@ -163,43 +153,6 @@ pub fn format(meta: &Meta) -> String {
     )
 }
 
-/// PRoot's `fscanf("%d %d %d ")` then `otod(mode)`. Missing fields read as `755 0 0`.
-pub fn parse(text: &[u8]) -> Meta {
-    let mut fields = text
-        .split(|b| b.is_ascii_whitespace())
-        .filter(|f| !f.is_empty())
-        .map(scan_int);
-    let mode = fields.next().flatten().map_or(0o755, otod);
-    let uid = fields.next().flatten().unwrap_or(0);
-    let gid = fields.next().flatten().unwrap_or(0);
-    Meta {
-        mode: mode as u32,
-        uid: uid as u32,
-        gid: gid as u32,
-    }
-}
-
-/// A leading `%d`: optional sign then digits.
-fn scan_int(s: &[u8]) -> Option<i32> {
-    let (neg, digits) = match s.first() {
-        Some(b'-') => (true, &s[1..]),
-        Some(b'+') => (false, &s[1..]),
-        _ => (false, s),
-    };
-    let end = digits
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(digits.len());
-    if end == 0 {
-        return None;
-    }
-    let mut v: i32 = 0;
-    for &d in &digits[..end] {
-        v = v.wrapping_mul(10).wrapping_add((d - b'0') as i32);
-    }
-    Some(if neg { v.wrapping_neg() } else { v })
-}
-
 /// Octal value to the decimal number with the same digits (`0o755` to `755`).
 pub fn dtoo(mut n: i32) -> i32 {
     let (mut octal, mut i) = (0i32, 1i32);
@@ -209,15 +162,4 @@ pub fn dtoo(mut n: i32) -> i32 {
         i = i.wrapping_mul(10);
     }
     octal
-}
-
-/// Decimal number read as octal digits (`755` to `0o755`).
-pub fn otod(mut n: i32) -> i32 {
-    let (mut decimal, mut pow) = (0i32, 1i32);
-    while n != 0 {
-        decimal = decimal.wrapping_add((n % 10).wrapping_mul(pow));
-        n /= 10;
-        pow = pow.wrapping_mul(8);
-    }
-    decimal
 }

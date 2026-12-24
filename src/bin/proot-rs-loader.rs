@@ -6,14 +6,23 @@
 #![no_std]
 #![no_main]
 
+#[path = "../fast/inside.rs"]
+mod inside;
 #[path = "../execve/loadscript.rs"]
 mod loadscript;
+#[path = "../fast/msm.rs"]
+mod msm;
+#[path = "../ext/fake_id0/record.rs"]
+mod record;
+#[path = "../fast/shared.rs"]
+mod shared;
 
 use core::arch::{asm, global_asm};
 use core::ffi::c_void;
 use core::ptr::{read_volatile, write_volatile};
 
-use loadscript::{Mmap, Open, StackExec, Start};
+use loadscript::{Inside, Mmap, Open, StackExec, Start};
+use shared::{Here, Shared, AREA, AREAS_ADDRESS, HERE_ADDRESS, SHARED_ADDRESS, THREADS};
 
 const SYS_OPENAT: u64 = 56;
 const SYS_CLOSE: u64 = 57;
@@ -25,11 +34,16 @@ const SYS_MPROTECT: u64 = 226;
 
 const AT_FDCWD: u64 = -100i64 as u64;
 const O_RDONLY_CLOEXEC: u64 = 0o2000000;
+const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
+const PROT_EXEC: u64 = 4;
 const PROT_RWX: u64 = 7;
 const PROT_GROWSDOWN: u64 = 0x0100_0000;
 const MAP_PRIVATE_FIXED: u64 = 0x02 | 0x10;
-const MAP_ANONYMOUS: u64 = 0x20;
+const MAP_SHARED_FIXED: u64 = 0x01 | 0x10;
+const MAP_PRIVATE: u64 = 0x02;
+/// Most of it is never used.
+const MAP_ANONYMOUS: u64 = 0x20 | 0x4000;
 const PR_SET_NAME: u64 = 15;
 
 const AT_NULL: u64 = 0;
@@ -123,10 +137,37 @@ unsafe extern "C" fn main(script: *const u64) -> ! {
                 syscall(SYS_MPROTECT, s.start, 1, PROT_RWX | PROT_GROWSDOWN, 0, 0, 0);
                 cursor = cursor.add(loadscript::words::<StackExec>());
             }
+            loadscript::INSIDE => {
+                let s = &*(cursor as *const Inside);
+                // Before anything else, so that what the kernel maps from now on is near.
+                let access = PROT_READ | PROT_EXEC;
+                let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+                let stubs = syscall(SYS_MMAP, 0, s.page, access, flags, u64::MAX, 0);
+                if !failed(stubs) && prepare(s.path) {
+                    let entry = inside::enter as *const () as u64;
+                    *(HERE_ADDRESS as *mut Here) = Here { entry, stubs };
+                }
+                cursor = cursor.add(loadscript::words::<Inside>());
+            }
             loadscript::START => start(&*(cursor as *const Start), fd),
             _ => die(b"bad load script\n"),
         }
     }
+}
+
+/// Maps what [`inside`] needs.
+unsafe fn prepare(path: u64) -> bool {
+    let fd = syscall(SYS_OPENAT, AT_FDCWD, path, O_RDONLY_CLOEXEC, 0, 0, 0);
+    if failed(fd) {
+        return false;
+    }
+    let (at, len) = (SHARED_ADDRESS, core::mem::size_of::<Shared>() as u64);
+    let shared = syscall(SYS_MMAP, at, len, PROT_READ, MAP_SHARED_FIXED, fd, 0);
+    syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+    let (at, len) = (AREAS_ADDRESS, THREADS as u64 * AREA);
+    let access = PROT_READ | PROT_WRITE;
+    let flags = MAP_PRIVATE_FIXED | MAP_ANONYMOUS;
+    shared == SHARED_ADDRESS && syscall(SYS_MMAP, at, len, access, flags, u64::MAX, 0) == at
 }
 
 unsafe fn map_file(m: &Mmap, fd: u64) {
@@ -305,6 +346,12 @@ unsafe extern "C" fn bcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
 /// libcore is built with unwinding and refers to this even with `panic = "abort"`.
 #[no_mangle]
 extern "C" fn rust_eh_personality() {}
+
+/// Asked for what the CPU can do by the atomics, on some targets. They do without an answer.
+#[no_mangle]
+extern "C" fn getauxval(_kind: u64) -> u64 {
+    0
+}
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {

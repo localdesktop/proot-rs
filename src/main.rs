@@ -22,5 +22,5 @@ fn main() {
             std::process::exit(1);
         }
     };
-    std::process::exit(proot_rs::supervisor::run(cfg));
+    std::process::exit(proot_rs::run(cfg));
 }

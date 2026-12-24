@@ -11,9 +11,10 @@ pub const MMAP_FILE: u64 = 2;
 pub const MMAP_ANON: u64 = 3;
 pub const STACK_EXEC: u64 = 4;
 pub const START: u64 = 5;
+pub const INSIDE: u64 = 6;
 
 /// Closes the file opened by the previous `Open`, if any, and opens `path` (address of a
-/// NUL-terminated guest path) read-only.
+/// NUL-terminated host path) read-only.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Open {
@@ -40,6 +41,16 @@ pub struct Mmap {
 pub struct StackExec {
     pub action: u64,
     pub start: u64,
+}
+
+/// Prepares [`crate::fast::inside`]: maps the file at `path` (address of a NUL-terminated host path)
+/// and a page of `page` bytes for stubs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Inside {
+    pub action: u64,
+    pub path: u64,
+    pub page: u64,
 }
 
 /// Closes the open file, fixes the auxiliary vector found above `stack_pointer`, names the
@@ -86,6 +97,12 @@ impl Mmap {
 impl StackExec {
     pub const fn encode(&self) -> [u64; 2] {
         [self.action, self.start]
+    }
+}
+
+impl Inside {
+    pub const fn encode(&self) -> [u64; 3] {
+        [self.action, self.path, self.page]
     }
 }
 

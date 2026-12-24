@@ -10,6 +10,7 @@ use crate::arch::{Regs, SCRATCH_ADDRESS, SCRATCH_SLOT, SCRATCH_SLOTS};
 use crate::config::Config;
 use crate::execve;
 use crate::ext;
+use crate::fast::Sites;
 use crate::syscall::Syscall;
 
 /// What the supervisor expects the next stop of this tracee to be.
@@ -86,6 +87,10 @@ pub struct Tracee {
     pub ignore_next_sigsys: bool,
     /// Just created, with SIGSYS still blocked: see `Supervisor::on_start_syscall`.
     pub starting: bool,
+    /// Shared by all that share memory.
+    pub sites: Rc<RefCell<Sites>>,
+    /// Signals to deliver once [`crate::fast`] is done.
+    pub held: Vec<libc::siginfo_t>,
     /// The rootfs and binds after a `chroot` into a guest directory (inherited by children).
     pub root: Option<Rc<Config>>,
     /// Per-thread extension state (fake ids, attached SysV shm segments...).
@@ -112,6 +117,11 @@ impl Tracee {
             tgid: if thread { parent.tgid } else { pid },
             parent: parent.pid,
             exe: parent.exe.clone(),
+            sites: if clone_flags & libc::CLONE_VM as u64 != 0 {
+                parent.sites.clone()
+            } else {
+                Rc::new(RefCell::new(parent.sites.borrow().clone()))
+            },
             root: parent.root.clone(),
             ext: parent.ext.child(clone_flags),
             ..Default::default()
